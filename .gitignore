@@ -1,0 +1,11 @@
+# Extracted AppImage (FreeCAD) — 98 MB of third-party binaries, never commit
+squashfs-root/
+
+# FreeCAD backups and locks
+*.FCStd1
+*.FCBak
+.~lock.*
+
+# OS noise
+.DS_Store
+Thumbs.db

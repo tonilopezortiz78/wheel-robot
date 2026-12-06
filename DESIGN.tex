@@ -1,0 +1,462 @@
+% Heavy-Payload Cargo Wheel Robot
+% Author: tony
+% Date: \today
+
+---
+title: "Heavy-Payload Cargo Wheel Robot"
+subtitle: "Design Document v0.1"
+author: tony
+date: \today
+geometry: margin=2.2cm
+fontsize: 11pt
+mainfont: DejaVu Sans
+monofont: DejaVu Sans Mono
+colorlinks: true
+linkcolor: blue!60!black
+urlcolor: blue!60!black
+toccolor: black
+---
+
+\newpage
+
+# Document purpose
+
+This is the working design document for a 3- or 4-wheel, non-balancing, teleoperated cargo robot built on aluminium 20/40-series extrusion, driven by salvaged hoverboard hub motors, with a Thinkpad on top as the operator interface.
+
+**Two formats, same content, pick whichever fits the moment:**
+
+- **Markdown (`DESIGN.md`)** — the source of truth. Edit it, diff it, link to images and figures, embed Mermaid diagrams. Version-control friendly. Read in any editor.
+- **PDF (`DESIGN.pdf`)** — generated from the Markdown by `make pdf`. Use it for sharing, printing, embedding CAD renders and schematics. **This is the format you send to anyone who just wants to read it.**
+
+Rebuild the PDF any time with:
+
+```bash
+make pdf
+```
+
+\newpage
+
+# 1. Goals and constraints (the one-page summary)
+
+## 1.1 One-paragraph statement
+
+Build a tall (1.6 m+), 3- or 4-wheel, non-balancing, teleoperated cargo robot that can carry 80-150 kg of mixed load (water-bottle cases, parts bins, etc.) on tiered shelves, drive at walking pace indoors and on smooth outdoor surfaces, and be controlled from a Thinkpad mounted on the operator tray. Safety is enforced by a dedicated microcontroller (ESP32-S3), not the laptop. The MVP is **teleop, not autonomy** — SLAM and Nav2 are added later, behind the same safety interface.
+
+## 1.2 Goals (what success looks like)
+
+| # | Goal                                                                              | Acceptance                                          |
+|---|-----------------------------------------------------------------------------------|-----------------------------------------------------|
+| 1 | Carry 100 kg of cargo on tiered shelves                                          | Static load test, 30 min, no deformation > 5 mm    |
+| 2 | Drive at 1.5 m/s flat, 0.5 m/s up a 5 deg ramp                                    | Measured with wheel odometry + stopwatch            |
+| 3 | Teleop latency < 50 ms end-to-end over USB tether                                 | Oscilloscope on heartbeat pin                       |
+| 4 | Safety: e-stop cuts motor power in < 200 ms                                       | Hardware test, all conditions                       |
+| 5 | Safety: deadman switch on the gamepad; release = stop                             | Verified by lifting finger off trigger              |
+| 6 | Safety: laptop freeze = stop                                                      | `kill -9` the bridge process, wheels stop < 200 ms  |
+| 7 | 30 min continuous operation at 50 kg load on one battery                          | Measured                                           |
+| 8 | Frame can be assembled / disassembled in < 1 h with hand tools                     | Build a 2nd robot (later)                          |
+| 9 | All software open source, no proprietary dependencies                             | `make licenses` prints the list                    |
+| 10| Cost < $1000 for the MVP (teleop, no autonomy, no lidar)                          | BOM spreadsheet                                    |
+
+## 1.3 Non-goals (out of scope for v0)
+
+- Outdoor / off-road operation.
+- Stairs, curbs, or thresholds > 30 mm.
+- Rain / IP rating.
+- High-speed (> 2 m/s).
+- Autonomous navigation beyond "go to GPS waypoint on a prebuilt map".
+- Multiple robots coordinating.
+- Onboard arm / manipulator.
+
+## 1.4 Constraints
+
+| Constraint              | Reason                                            |
+|-------------------------|---------------------------------------------------|
+| Total mass (loaded) < 200 kg | Caster and frame rated for this                |
+| Indoor footprint 0.7 m x 0.7 m | Fits through standard doors                  |
+| Battery 36 V nominal, Li-ion with BMS | Reuses hoverboard pack                    |
+| All structural fasteners M5 / T-slot nuts | Standard 20/40-series aluminium             |
+| All electronics off-the-shelf, no reflow | No SMD assembly                      |
+| ROS 2 Jazzy (Ubuntu 24.04) | Current LTS until 2029                            |
+| All software OSI-approved licences | Project policy                             |
+
+\newpage
+
+# 2. The 30-second architecture
+
+```
++----------------------- THINKPAD (operator, on top) -----------------------+
+| [gamepad] -> [ROS 2 Jazzy] -> [teleop_twist_joy] -> [/cmd_vel]           |
+|                                        |                                  |
+|                              [safety_monitor]                              |
+|                                        |                                  |
+|                            USB CDC 50 Hz heartbeat + /cmd_vel              |
++----------------------------------------|----------------------------------+
+                                         |
++----------------------------------------|----------------------------------+
+| ESP32-S3 safety co-processor           v                                  |
+|   50 Hz heartbeat watchdog -> motor gating                               |
+|   e-stop GPIO -> 5 V relay on motor power                                |
+|   deadman switch logic                                                   |
+|   INA219 battery monitor (undervoltage alarm)                            |
+|                                        |                                  |
+|                       UART @ 115200 to hoverboard mainboard                |
++----------------------------------------|----------------------------------+
+                                         |
++----------------------------------------|----------------------------------+
+| Hoverboard mainboard (stock, flashed with hoverboard-firmware-hack)       |
+|   FOC motor control, 36 V, hall sensors                                  |
+|                                        |                                  |
+|              [Left hub]   [Right hub]  (8"-10" wheels)                   |
++----------------------------------------|----------------------------------+
+                                         |
++----------------------------------------|----------------------------------+
+| Frame: 4040 base + 4040 verticals + 2020 bracing, 1.6 m tall              |
+| Shelves: 2-3 tiers, 80-150 kg total                                     |
+| 36 V hoverboard battery + 36 V->5 V DC-DC for electronics                |
+| Hardware e-stop mushroom button, twist-to-release                        |
++--------------------------------------------------------------------------+
+```
+
+The laptop is the **brain** (planning, perception, UI, Foxglove).  
+The ESP32 is the **spinal cord** (safety state machine, deadman, watchdog).  
+The hoverboard mainboard is the **muscle** (FOC motor control).  
+The aluminium frame is the **skeleton**.
+
+The three layers must fail independently. If the laptop freezes, the robot stops. If the ESP32 freezes, the hardware watchdog resets it AND the relay drops. If the mainboard loses UART, the motors idle (no command = zero throttle in the firmware).
+
+\newpage
+
+# 3. Design decisions and rationale
+
+This section records the *why* behind the choices. The detail specs follow in section 4.
+
+## 3.1 Why 3 wheels, not 2 or 4
+
+- **2 wheels, self-balancing** — rejected. Top-heavy 1.6 m + 100 kg cargo + differential steering is asking for a tip-over. The 2018-2024 generation of hoverboard robot projects hits a payload wall around 30 kg.
+- **4 wheels, 4WD skid-steer** — works, but for a 200 kg robot you need bigger motors, more battery, and a wider track. Overkill for the MVP.
+- **3 wheels, 2 driven + 1 caster** — chosen. Statically stable (no balancing). Simple kinematics. Standard `diff_drive_controller` model. Easy to upgrade to 4WD later by adding a second hoverboard mainboard in the rear.
+
+## 3.2 Why an ESP32 between the laptop and the motors
+
+The laptop runs a non-real-time OS. A 200 ms hiccup (garbage collector, WiFi retry, kernel scheduler, desktop notification) at 1.5 m/s = 30 cm of uncontrolled motion with 200 kg on top. The ESP32 is a 240 MHz dual-core microcontroller with hardware timers and a deterministic loop. It is the **only** place the e-stop relay is driven from. The laptop cannot be the only stop path.
+
+This is exactly the same architecture as a certified industrial AGV: PLC holds the safety chain, laptop holds the HMI.
+
+## 3.3 Why a wired USB tether for the MVP
+
+- No WiFi interference, no roaming, no encryption overhead.
+- Latency < 1 ms, no jitter tail.
+- The USB cable *is* the deadman: pulled out = heartbeat stops = ESP32 commands zero.
+- Adds wireless later (5G M.2 module on the laptop) without changing the safety layer.
+
+## 3.4 Why ROS 2 Jazzy
+
+ROS 1 Noetic end-of-life: May 2025. Jazzy Jalisco is the current LTS, supported until May 2029, on Ubuntu 24.04.
+
+## 3.5 Why FreeCAD 1.1
+
+Native Linux, parametric 3D, can export URDF for the simulator, has a `TechDraw` workbench for 2D drawings to take to the saw. Only serious open-source CAD on Linux with assembly support.
+
+## 3.6 Why hoverboard-firmware-hack on the stock mainboard
+
+- Two 350 W BLDC motors + mainboard + 36 V battery for ~$50 used.
+- Reflashed with `hoverboard-firmware-hack` it accepts `speed` + `steer` over UART.
+- FOC with hall sensors is already tuned, the STM32 FOC stack is good.
+- Bipropellant fork is a more reliable mission-control variant.
+
+## 3.7 Indoor MVP vs outdoor 5G + GPS
+
+- **MVP (indoor, no autonomy)**: USB tether, no 5G, no GPS, no RPLIDAR. ~$500-700.
+- **Outdoor (later)**: add a **SIM8262E-M2 5G M.2 module** in a USB3 enclosure (~$100), data-only SIM, and the same module's GNSS for GPS. Runs natively on Ubuntu 24.04 via `qmi_wwan` / `ModemManager`.
+- **Why not a phone**: the phone can't be the brain. You need ROS 2 + Foxglove + terminal + editor on the operator side. The phone is fine as a 5G hotspot, but you'd still need the laptop.
+- **Why not a USB 5G dongle**: many "5G" USB sticks are actually LTE Cat-12 rebadged. The SIM8262E / RM520N is the genuine Sub-6 GHz 5G module, ~$100, with GPS, Ethernet-over-USB, and a proper Linux driver.
+
+\newpage
+
+# 4. Detailed spec
+
+## 4.1 Mechanical (frame)
+
+Extrusion: Bosch-Rexroth-compatible 20-series and 40-series T-slot.
+
+| Part                     | Profile | Length  | Qty | Notes                              |
+|--------------------------|---------|---------|-----|------------------------------------|
+| Base long rail           | 4040    | 0.6 m   | 2   | front + back                       |
+| Base cross rail          | 4040    | 0.55 m  | 2   | left + right                       |
+| Vertical post            | 4040    | 1.6 m   | 4   | corners                            |
+| Diagonal brace           | 2020    | ~0.7 m  | 4   | sides                              |
+| Top frame                | 2020    | 0.6 m   | 2   | top rails                          |
+| Top cross                | 2020    | 0.55 m  | 2   | top                                |
+| Shelf frame              | 2020    | 0.5 m   | 8   | 2 shelves x 4 rails                |
+| Thinkpad tray cross      | 2020    | 0.5 m   | 2   | at 1.4 m height                    |
+
+Total aluminium ~$170.
+
+Casters: 100 mm swivel caster, M8 stem, 1 per robot. Mounted under the rear centre of the base.
+
+Wheels: hoverboard hub motors, 6.5" (165 mm) or 8" (200 mm). 6.5" gives more top speed, 8" gives better obstacle clearance and torque. Pick 8" for the MVP.
+
+## 4.2 Drive
+
+- 2x hoverboard hub motors, 36 V, 350 W nominal each, ~17 Nm peak torque.
+- 2x stock hoverboard mainboards, reflashed with `hoverboard-firmware-hack`.
+- Motor clamps: 3D-printed PETG/ASA, see `figures/motor_clamp.STEP` (to add once modelled).
+- No gear reduction (hub motors).
+
+## 4.3 Electrical
+
+| Rail         | Source                       | Current        | Loads                      |
+|--------------|------------------------------|----------------|----------------------------|
+| 36 V nominal | Hoverboard battery, 4-8 Ah   | 30 A peak      | Hoverboard mainboards      |
+| 5 V / 5 A    | 36 V -> 5 V DC-DC (meanwell) | 5 A            | ESP32, RPLIDAR (later), relay coil, fan |
+| 3.3 V        | LDO on ESP32                 | 0.5 A          | IMU, INA219                |
+
+Fuse: 30 A inline on the 36 V rail, immediately after the battery. Hardware e-stop cuts the 36 V rail *before* the fuse.
+
+## 4.4 Electronics
+
+| Item                                | Part                              | Interface            | Connected to     |
+|-------------------------------------|-----------------------------------|----------------------|------------------|
+| Safety co-processor                 | ESP32-S3 DevKitC                  | USB CDC + GPIO       | Laptop + relays  |
+| IMU                                 | Adafruit BNO055                   | I2C                  | ESP32            |
+| Battery monitor                     | INA219 (Adafruit)                 | I2C                  | ESP32            |
+| E-stop                              | Mushroom button, twist-to-release | GPIO (active low)    | ESP32 + 5V relay |
+| Safety relay                        | 1-channel 5V opto relay           | GPIO                 | ESP32            |
+| Motor driver (left)                 | Hoverboard mainboard #1           | UART 115200          | ESP32            |
+| Motor driver (right)                | Hoverboard mainboard #2           | UART 115200          | ESP32            |
+| Onboard SBC (MVP = laptop)          | Thinkpad T480/T490                | USB CDC              | ESP32            |
+| Gamepad                             | Xbox/PS/8BitDo over USB           | USB HID              | Laptop           |
+| 5G + GPS (outdoor, later)           | SIM8262E-M2 5G M.2 + USB3 carrier | USB3 / Ethernet / NMEA on serial | Laptop |
+| LiDAR (later, v0.2)                 | RPLIDAR A1                        | USB                  | Laptop           |
+| Camera (later, v0.3)                | Intel RealSense D435i             | USB 3                | Laptop           |
+
+## 4.5 Serial protocol (Laptop <-> ESP32)
+
+A 10-byte frame, 50 Hz.
+
+| Byte | Name        | Meaning                                            |
+|------|-------------|----------------------------------------------------|
+| 0    | header_lo   | 0xAA                                              |
+| 1    | header_hi   | 0x55                                              |
+| 2-3  | v_lin       | linear velocity, mm/s, signed LE                   |
+| 4-5  | v_ang       | angular velocity, mrad/s, signed LE                |
+| 6    | deadman     | 0 = no, 1 = yes                                    |
+| 7    | flags       | bit0=enable, bit1=estop, bit2=soft_estop          |
+| 8    | seq         | 0-255 rolling                                     |
+| 9    | checksum    | XOR of bytes 2-8                                  |
+
+ESP32 -> Laptop, 24 bytes:
+
+| Byte | Name        | Meaning                                            |
+|------|-------------|----------------------------------------------------|
+| 0-1  | header      | 0xBB 0x66                                          |
+| 2    | seq_ack     | last received seq                                  |
+| 3-4  | bat_mv      | battery mV                                         |
+| 5-6  | cur_ma      | total current, mA                                  |
+| 7-8  | rpm_l       | left wheel RPM                                     |
+| 9-10 | rpm_r       | right wheel RPM                                    |
+| 11   | state       | bit0=estop, bit1=heartbeat_ok, bit2=fault          |
+| 12   | flags       | reserved                                           |
+| 13-14| imu_yaw     | centi-degrees, signed LE                           |
+| 15-16| imu_pitch   | centi-degrees, signed LE                           |
+| 17-18| imu_roll    | centi-degrees, signed LE                           |
+| 19-20| nearest_cm  | distance to nearest obstacle (from LiDAR, later)   |
+| 21-22| reserved    | 0                                                  |
+| 23   | checksum    | XOR of bytes 2-22                                  |
+
+## 4.6 Software
+
+Laptop:
+- Ubuntu 24.04 LTS
+- ROS 2 Jazzy Jalisco
+- `ros-jazzy-joy`, `ros-jazzy-teleop-twist-joy`, `ros-jazzy-teleop-twist-keyboard`
+- `ros-jazzy-foxglove-bridge`
+- `ros-jazzy-rmw-cyclonedds`
+- Python 3.12 + `rclpy` for the laptop-side bridge script
+
+ESP32:
+- Arduino-ESP32 framework, PlatformIO or Arduino IDE
+- Pure C++ safety state machine, no OS, no allocator on the hot path
+- Hardware timer for 50 Hz heartbeat
+- Hardware watchdog timer (1 s timeout)
+
+Hoverboard mainboard (flashed once, never touched again):
+- `hoverboard-firmware-hack`, configured for UART input
+
+\newpage
+
+# 5. Safety analysis (informal, FMEA-style)
+
+| Hazard                                          | Severity | Probability | Mitigation                                               |
+|-------------------------------------------------|----------|-------------|----------------------------------------------------------|
+| Laptop freezes                                   | High     | Medium      | 200 ms heartbeat timeout in ESP32 -> zero motor command  |
+| ESP32 freezes                                    | High     | Low         | Hardware watchdog resets ESP32; relay drops on GPIO low  |
+| E-stop button stuck (not pressed on demand)     | High     | Low         | Hardware: button is in series with relay coil             |
+| E-stop button stuck (pressed, not released)     | Medium   | Low         | Software: estop_state must be cleared by message, not by relay alone |
+| WiFi / network loss (outdoor mode)              | High     | Medium      | Same heartbeat, longer timeout (500 ms) over wireless     |
+| Battery dies mid-run                             | Medium   | Low         | BMS cuts off, robot stops, no recovery (acceptable)      |
+| Wheel command exceeds safe limit                | High     | Low         | ESP32 clamps `v_lin` and `v_ang` to configurable max     |
+| Current draw exceeds motor spec                 | Medium   | Medium      | INA219 alarm in ESP32 -> soft derate                     |
+| Tip-over (top-heavy load)                        | High     | Medium      | Tipping alarm from IMU pitch in ESP32 -> cut motors       |
+| Cargo falls off shelves                          | Medium   | Medium      | Shelf lips, bungee cords, low CoG                       |
+| Cable snag / operator pulled toward robot       | High     | Low         | E-stop on tether, USB cable < 3 m, max v_lin 0.5 m/s when tethered |
+
+\newpage
+
+# 6. Bill of materials (MVP, indoor teleop, no autonomy)
+
+| Item                                          | Qty | USD  |
+|-----------------------------------------------|-----|------|
+| Used hoverboard (1 mainboard + 2 wheels + 36V battery) | 1 | 60 |
+| 4040 aluminium extrusion 0.6 m                | 2   | 30   |
+| 4040 aluminium extrusion 0.55 m               | 2   | 28   |
+| 4040 aluminium extrusion 1.6 m                | 4   | 130  |
+| 2020 aluminium extrusion 0.5 m                | 8   | 40   |
+| 2020 aluminium extrusion 0.7 m (brace)         | 4   | 25   |
+| T-slot nuts, M5x10, M5x12, M5x16 (assorted)   | 1   | 25   |
+| ESP32-S3 DevKitC                              | 1   | 12   |
+| Adafruit BNO055 IMU                           | 1   | 15   |
+| Adafruit INA219 board                         | 1   | 5    |
+| Mushroom e-stop button (twist release)        | 1   | 10   |
+| 5V opto relay module, 1-ch                    | 1   | 5    |
+| 30 A inline fuse + holder                     | 1   | 5    |
+| 36V -> 5V DC-DC, 5-10 A                       | 1   | 15   |
+| Caster wheel 100 mm, M8 stem                  | 1   | 10   |
+| Thinkpad (used T480/T490)                     | 1   | 150  |
+| Xbox / 8BitDo gamepad                         | 1   | 25   |
+| USB-A to USB-C cable (data, 2 m)              | 1   | 5    |
+| 3D-printed clamps, gussets, tray (PETG)       | -   | 10   |
+| Wire, terminals, heat-shrink                  | -   | 30   |
+| **Total MVP**                                 |     | **~635** |
+
+## 6.1 Optional v0.2 add-ons (outdoor + autonomy)
+
+| Item                                | USD  |
+|-------------------------------------|------|
+| RPLIDAR A1                          | 100  |
+| SIM8262E-M2 5G + USB3 carrier       | 110  |
+| Data-only SIM (first year)          | 120  |
+| 2nd hoverboard (4WD upgrade)        | 60   |
+| Intel RealSense D435i               | 300  |
+
+\newpage
+
+# 7. Open-source licences
+
+| Component                    | Licence      |
+|------------------------------|--------------|
+| ROS 2 (core)                 | Apache-2.0 / various BSD |
+| FreeCAD 1.1                  | LGPL-2       |
+| Gazebo Sim Harmonic          | Apache-2.0   |
+| Nav2, slam_toolbox           | Apache-2.0 / BSD |
+| Foxglove Studio / Bridge     | MPL-2.0      |
+| hoverboard-firmware-hack     | GPL-3.0      |
+| Bipropellant                 | GPL-3.0      |
+| hoverboard-driver (ROS 2)    | MIT          |
+| micro-ROS                    | Apache-2.0   |
+| ESP32 Arduino core           | LGPL-2.1     |
+| Ubuntu 24.04                 | Various open |
+
+The hoverboard firmware is GPL-3, but it runs on a separate microcontroller and is not linked into our code, so it does not impose GPL-3 on this project.
+
+\newpage
+
+# 8. Build order
+
+1. Salvage a donor hoverboard, confirm motors and BMS.
+2. Flash the mainboard with `hoverboard-firmware-hack`. Bench-test the wheels with a USB-UART cable.
+3. Build the ESP32 safety co-processor on a breadboard: heartbeat, e-stop, INA219.
+4. Install ROS 2 Jazzy on the Thinkpad. Plug in the gamepad. Run `teleop_twist_joy`.
+5. Write the Python bridge: `/cmd_vel` -> serial -> ESP32. ESP32 -> serial -> ROS topics.
+6. Wire ESP32 -> hoverboard mainboard. Verify safety: kill the Python process, wheels stop in < 200 ms.
+7. Add the second drive wheel. Calibrate direction.
+8. Add the caster. Lower the robot. Drive in a straight line, no crab.
+9. Build the aluminium frame in FreeCAD. Cut. Bolt.
+10. Tether test. Verify deadman, e-stop, battery alarm.
+11. Add cargo gradually: 10, 30, 60, 100 kg.
+12. v0.2: add RPLIDAR + slam_toolbox.
+13. v0.2: add 5G module + GPS.
+14. v0.3: add Nav2.
+15. v0.3: add RealSense + object detection.
+
+\newpage
+
+# 9. References
+
+- ROMR paper, Llanes et al., *SoftwareX* 23, 2023. https://www.sciencedirect.com/science/article/pii/S2468067223000330
+- Robaka 2 (NVIDIA / Makarov). https://developer.nvidia.com/embedded/community/jetson-projects/robaka_2
+- hoverboard-firmware-hack. https://github.com/lucysrausch/hoverboard-firmware-hack
+- Bipropellant. https://github.com/bipropellant
+- hoverboard-driver (ROS 2 humble branch). https://github.com/hoverboard-robotics/hoverboard-driver
+- micro-ROS for Arduino / ESP32. https://github.com/micro-ROS/micro_ros_arduino
+- Hardware watchdogs & heartbeats (HB Robotics KB). https://wimblerobotics.github.io/hardware/hardware-watchdogs-and-heartbeats/
+- FreeCAD 1.1. https://www.freecad.org
+- ROS 2 Jazzy docs. https://docs.ros.org/en/jazzy/
+- Gazebo Sim Harmonic. https://gazebosim.org
+- Vention extrusion deflection calculator. https://vention.io/tools/calculators/deflection
+- MISUMI extrusion load PDF. https://us.misumi-ec.com/pdf/fa/2010/p2433.pdf
+- Nav2 GPS tutorial. https://docs.nav2.org/tutorials/docs/navigation2_with_gps.html
+- Foxglove Studio. https://foxglove.dev
+
+\newpage
+
+# 10. Figures (placeholders, fill as we go)
+
+| Figure                         | File                                       | Status  |
+|--------------------------------|--------------------------------------------|---------|
+| Frame concept sketch           | `figures/frame_concept.svg`                | TODO    |
+| Frame rendered in FreeCAD      | `figures/frame_render.png`                 | TODO    |
+| Motor clamp detail             | `figures/motor_clamp.png`                  | TODO    |
+| Wiring diagram                 | `figures/wiring.png`                       | TODO    |
+| Electrical schematic (KiCad)   | `figures/schematic.pdf`                    | TODO    |
+| PCB for the safety MCU         | `figures/safety_pcb.png`                   | TODO    |
+| URDF model in RViz             | `figures/urdf_rviz.png`                    | TODO    |
+| Gazebo simulation              | `figures/gazebo.png`                       | TODO    |
+| Battery / 36 V wiring          | `figures/battery.png`                      | TODO    |
+| Shelves / cargo mount detail   | `figures/shelves.png`                      | TODO    |
+
+Each figure is referenced from a Markdown section above. When the file exists, `make pdf` will embed it.
+
+\newpage
+
+# 11. Open questions
+
+- 6.5" vs 8" wheels for the MVP? **Recommend 8"** for the higher torque, can swap later.
+- 2WD vs 4WD for v0.1? **Recommend 2WD** for cost, add 4WD in v0.2.
+- 36 V battery: reuse donor or buy a new 36 V hoverboard pack? **Reuse if BMS is healthy** (load test 30 min).
+- Where does the Thinkpad live physically? On a top tray at 1.4 m, or a swing arm? **Top tray for now**, swing arm later.
+- Outdoor 5G: when? **v0.2**, not v0.1.
+- Self-balancing for a 1.6 m tall heavy robot? **No**, tip-over is not solvable with a narrow base and a high CoG. Static stability only.
+
+\newpage
+
+# Appendix A: How this document is built
+
+```
+wheel_robot/
+  DESIGN.md            # source Markdown
+  DESIGN.tex           # generated by pandoc, intermediate
+  DESIGN.pdf           # final PDF, the thing you read
+  Makefile             # `make pdf` rebuilds the PDF
+  figures/             # CAD renders, schematics, photos
+    *.png, *.svg, *.pdf
+  firmware/            # ESP32 sketch (TODO)
+  host/                # laptop-side Python bridge (TODO)
+```
+
+Rebuild the PDF:
+
+```bash
+make pdf
+```
+
+Requires `pandoc` and `texlive-xetex` (apt install pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommended).
+
+\newpage
+
+# Appendix B: Revision history
+
+| Version | Date       | Author | Notes                              |
+|---------|------------|--------|------------------------------------|
+| v0.0    | 2026-06-18 | tony   | Initial research dump              |
+| v0.1    | 2026-06-18 | tony   | Restructured as proper design doc with goals, architecture, BOM, build order, FMEA |
